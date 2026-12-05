@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"syscall"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 // BeChild reports false: only Plan 9 servers start children that need it.
@@ -32,6 +34,26 @@ func shellCmd() *exec.Cmd {
 }
 
 func ptyShellCmd() *exec.Cmd { return shellCmd() }
+
+// startPTY starts cmd in a new session whose controlling terminal is a new
+// pseudo-terminal of cols by rows (if known), and returns its controller.
+func startPTY(cmd *exec.Cmd, cols, rows uint32) (*os.File, error) {
+	var ws *pty.Winsize
+	if cols > 0 && rows > 0 {
+		ws = winsize(cols, rows)
+	}
+	// The new session is also a new process group, for signalProcess.
+	return pty.StartWithAttrs(cmd, ws, &syscall.SysProcAttr{Setsid: true, Setctty: true})
+}
+
+// resizePTY sets the size of the pseudo-terminal with controller ptm.
+func resizePTY(ptm *os.File, cols, rows uint32) error {
+	return pty.Setsize(ptm, winsize(cols, rows))
+}
+
+func winsize(cols, rows uint32) *pty.Winsize {
+	return &pty.Winsize{Cols: uint16(min(cols, 0xffff)), Rows: uint16(min(rows, 0xffff))}
+}
 
 func sessionEnv(home, user string) []string {
 	return append(os.Environ(), "HOME="+home, "USER="+user)

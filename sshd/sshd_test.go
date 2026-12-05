@@ -183,6 +183,70 @@ func TestSignal(t *testing.T) {
 	}
 }
 
+func TestPTYExec(t *testing.T) {
+	c := startServer(t)
+	s, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RequestPty("xterm", 40, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.Output("tty; stty size; echo $TERM; exit 4")
+	var ee *ssh.ExitError
+	if !errors.As(err, &ee) || ee.ExitStatus() != 4 {
+		t.Fatalf("Output = %q, %v; want exit status 4", out, err)
+	}
+	got := strings.Split(strings.TrimSpace(strings.ReplaceAll(string(out), "\r", "")), "\n")
+	if len(got) != 3 || !strings.HasPrefix(got[0], "/dev/") || got[1] != "40 100" || got[2] != "xterm" {
+		t.Errorf("output = %q; want a /dev tty, \"40 100\", and \"xterm\"", got)
+	}
+}
+
+func TestPTYShell(t *testing.T) {
+	c := startServer(t)
+	s, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RequestPty("xterm", 24, 80, nil); err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := s.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	s.Stdout = &out
+	if err := s.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WindowChange(30, 90); err != nil {
+		t.Fatal(err)
+	}
+	// ^C must interrupt the foreground job, not end the session.
+	io.WriteString(stdin, "sleep 60\n")
+	time.Sleep(500 * time.Millisecond)
+	io.WriteString(stdin, "\x03")
+	io.WriteString(stdin, "stty size; exit 6\n")
+	done := make(chan error, 1)
+	go func() { done <- s.Wait() }()
+	select {
+	case err := <-done:
+		var ee *ssh.ExitError
+		if !errors.As(err, &ee) || ee.ExitStatus() != 6 {
+			t.Fatalf("Wait = %v; want exit status 6; output %q", err, out.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("shell didn't exit; output %q", out.String())
+	}
+	if !strings.Contains(out.String(), "30 90") {
+		t.Errorf("output %q lacks the new size \"30 90\"", out.String())
+	}
+}
+
 func TestConcurrentSessions(t *testing.T) {
 	c := startServer(t)
 	s1, err := c.NewSession()

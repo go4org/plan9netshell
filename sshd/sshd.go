@@ -24,8 +24,9 @@
 // kills the exec'd program too. It always starts child processes with
 // os/exec.
 //
-// It also builds on other Unix-like systems, with /bin/sh in place of rc and
-// no PTY support, so that its tests can run there.
+// It also works on other Unix-like systems, including Android, with /bin/sh
+// in place of rc. There, sessions with a PTY request run on a real
+// pseudo-terminal, which follows the client's window size.
 package sshd
 
 import (
@@ -365,10 +366,18 @@ func relay(ch ssh.Channel, c net.Conn) {
 	<-done
 }
 
-// ptyRequest is the start of the pty-req payload (RFC 4254 section 6.2).
+// ptyRequest is the pty-req payload (RFC 4254 section 6.2).
 type ptyRequest struct {
-	Term string
-	Rest []byte `ssh:"rest"`
+	Term          string
+	Columns, Rows uint32
+	Width, Height uint32 // pixels
+	Modes         string
+}
+
+// windowChangeRequest is the window-change payload (RFC 4254 section 6.7).
+type windowChangeRequest struct {
+	Columns, Rows uint32
+	Width, Height uint32 // pixels
 }
 
 // envRequest is the env request payload (RFC 4254 section 6.4).
@@ -393,9 +402,11 @@ type session struct {
 	env []string
 	pty bool
 
-	mu      sync.Mutex
-	started bool
-	cmd     *exec.Cmd // nil until started, and for sftp
+	mu         sync.Mutex
+	started    bool
+	cmd        *exec.Cmd // nil until started, and for sftp
+	cols, rows uint32    // terminal size; zero if unknown
+	ptm        *os.File  // pseudo-terminal controller, if the program has one
 }
 
 func (cs *connState) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
@@ -421,8 +432,21 @@ func (ss *session) handleRequest(req *ssh.Request) bool {
 		}
 		ss.pty = true
 		ss.env = append(ss.env, "TERM="+p.Term)
+		ss.mu.Lock()
+		ss.cols, ss.rows = p.Columns, p.Rows
+		ss.mu.Unlock()
 		return true
 	case "window-change":
+		var w windowChangeRequest
+		if err := ssh.Unmarshal(req.Payload, &w); err != nil {
+			return false
+		}
+		ss.mu.Lock()
+		defer ss.mu.Unlock()
+		ss.cols, ss.rows = w.Columns, w.Rows
+		if ss.ptm != nil {
+			resizePTY(ss.ptm, w.Columns, w.Rows)
+		}
 		return true
 	case "env":
 		var e envRequest
@@ -487,6 +511,20 @@ func (ss *session) start(command string, isSFTP bool) bool {
 	}
 	cmd.Dir = ss.cs.srv.dir()
 	cmd.Env = append(sessionEnv(ss.cs.srv.dir(), ss.cs.conn.User()), ss.env...)
+	if ss.pty {
+		ptm, err := startPTY(cmd, ss.cols, ss.rows)
+		switch {
+		case err == nil:
+			ss.cmd, ss.ptm = cmd, ptm
+			go ss.relayPTY(cmd, ptm)
+			return true
+		case !errors.Is(err, errNoPTY):
+			fmt.Fprintf(ss.ch.Stderr(), "cisshd: %v\r\n", err)
+			ss.cs.srv.logf("starting %q on a pty: %v", cmd.Args, err)
+			return false
+		}
+		// Otherwise, the program does its own terminal handling.
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		ss.cs.srv.logf("stdin pipe: %v", err)
@@ -515,6 +553,33 @@ func (ss *session) start(command string, isSFTP bool) bool {
 		ss.exit(exitStatus(cmd.ProcessState, err))
 	}()
 	return true
+}
+
+// errNoPTY is returned by startPTY on systems without pseudo-terminals.
+var errNoPTY = errors.New("no pseudo-terminals")
+
+// relayPTY copies between the channel and cmd's pseudo-terminal controller
+// ptm until cmd exits, then reports its exit status.
+func (ss *session) relayPTY(cmd *exec.Cmd, ptm *os.File) {
+	go io.Copy(ptm, ss.ch)
+	outDone := make(chan struct{})
+	go func() {
+		io.Copy(ss.ch, ptm)
+		close(outDone)
+	}()
+	err := cmd.Wait()
+	// Reads from ptm fail once the output is drained and the terminal has
+	// no more users, but a background process might keep it open.
+	select {
+	case <-outDone:
+	case <-time.After(time.Second):
+	}
+	ss.mu.Lock()
+	ptm.Close()
+	ss.ptm = nil
+	ss.mu.Unlock()
+	ss.ch.CloseWrite()
+	ss.exit(exitStatus(cmd.ProcessState, err))
 }
 
 func (ss *session) serveSFTP() {

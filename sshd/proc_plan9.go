@@ -98,3 +98,8 @@ func processExitStatus(ps *os.ProcessState, err error) int {
 	}
 	return plan9exit.Code(w.Msg)
 }
+
+// startPTY returns errNoPTY: plan9netshell provides the terminal instead.
+func startPTY(cmd *exec.Cmd, cols, rows uint32) (*os.File, error) { return nil, errNoPTY }
+
+func resizePTY(ptm *os.File, cols, rows uint32) error { return errNoPTY }
